@@ -4,7 +4,10 @@
         --model.dim 256 --model.depth 6 --flow.prior_std 4.0
 
 Every field of ``TrainConfig`` (including the nested ``model.*`` / ``flow.*``) is a CLI flag.
-Logs go to ``<out_dir>/log.jsonl``; checkpoints to ``<out_dir>/last.pt`` and ``step_*.pt``.
+Logs go to ``<out_dir>/log.jsonl``; checkpoints to ``<out_dir>/best.pt``, ``last.pt`` and
+``step_*.pt``. ``validate()`` runs under a fixed seed (restoring the training RNG afterwards), so
+the best checkpoint is selected on comparable numbers: the minimum ``best_metric`` at/after
+``best_min_step`` is saved as ``best.pt``, with its record in ``best.json``.
 """
 
 from __future__ import annotations
@@ -46,6 +49,9 @@ class TrainConfig:
     log_every: int = 50
     val_every: int = 2000
     val_num_sampled: int = 64  # complexes sampled for RMSD at each validation
+    val_seed: int = 1234  # validate() runs under this seed, then puts the training RNG back
+    best_metric: str = "val/rmsd_median"  # lower is better; "" disables best.pt selection
+    best_min_step: int = 0  # a best checkpoint may only be taken at steps >= this
     save_every: int = 5000
     model: ModelConfig = field(default_factory=ModelConfig)
     flow: FlowConfig = field(default_factory=FlowConfig)
@@ -96,35 +102,48 @@ def ema_update(ema: torch.nn.Module, model: torch.nn.Module, decay: float) -> No
 
 @torch.no_grad()
 def validate(model: PocketDiT, loader: DataLoader, cfg: TrainConfig, device: torch.device) -> dict[str, float]:
-    model.eval()
-    losses, rmsds, centroids, floors = [], [], [], []
-    for batch in loader:
-        batch = to_device(batch, device)
-        with autocast(cfg, device):
-            _, m = flow_matching_loss(model, batch, cfg.flow)
-            losses.append(m["loss"])
-            if len(rmsds) < cfg.val_num_sampled:
-                x = sample(model, batch, cfg.flow)
-                if cfg.flow.fragments:
-                    # Against the true pose, scored under each fragment's best tied labelling, next
-                    # to the floor: what the same metric gives the best pose the templates can take.
-                    rmsds.extend(pose_rmsd(x, batch).tolist())
-                    eye = torch.eye(3, device=device).expand_as(batch["frag_rot"][:, :, 0])
-                    target = assemble(batch, select_targets(batch, eye)[0], batch["frag_trans"])
-                    floors.extend(pose_rmsd(target, batch).tolist())
-                else:
-                    rmsds.extend(rmsd(x, batch["lig_pos"], batch["lig_mask"]).tolist())
-                centroids.extend(centroid_error(x, batch["lig_pos"], batch["lig_mask"]).tolist())
-    model.train()
-    out = {"val/loss": sum(losses) / len(losses)}
-    if rmsds:
-        r, c = torch.tensor(rmsds), torch.tensor(centroids)
-        out.update({"val/rmsd_median": r.median().item(), "val/rmsd<2A": (r < 2.0).float().mean().item()})
-        # Compare against the same number on a cross-docked set: see flow.centroid_error.
-        out["val/centroid_err_median"] = c.median().item()
-    if floors:
-        out["val/floor_median"] = torch.tensor(floors).median().item()
-    return out
+    # ``sample`` draws prior noise, so two evaluations of the same weights only match if they see the
+    # same noise. Run the whole validation under ``val_seed`` and restore the training RNGs afterwards,
+    # or validation would perturb the very trajectory it is supposed to measure.
+    cpu_rng = torch.get_rng_state()
+    cuda_rng = torch.cuda.get_rng_state_all() if device.type == "cuda" else None
+    try:
+        torch.manual_seed(cfg.val_seed)
+        if cuda_rng is not None:
+            torch.cuda.manual_seed_all(cfg.val_seed)
+        model.eval()
+        losses, rmsds, centroids, floors = [], [], [], []
+        for batch in loader:
+            batch = to_device(batch, device)
+            with autocast(cfg, device):
+                _, m = flow_matching_loss(model, batch, cfg.flow)
+                losses.append(m["loss"])
+                if len(rmsds) < cfg.val_num_sampled:
+                    x = sample(model, batch, cfg.flow)
+                    if cfg.flow.fragments:
+                        # Against the true pose, scored under each fragment's best tied labelling, next
+                        # to the floor: what the same metric gives the best pose the templates can take.
+                        rmsds.extend(pose_rmsd(x, batch).tolist())
+                        eye = torch.eye(3, device=device).expand_as(batch["frag_rot"][:, :, 0])
+                        target = assemble(batch, select_targets(batch, eye)[0], batch["frag_trans"])
+                        floors.extend(pose_rmsd(target, batch).tolist())
+                    else:
+                        rmsds.extend(rmsd(x, batch["lig_pos"], batch["lig_mask"]).tolist())
+                    centroids.extend(centroid_error(x, batch["lig_pos"], batch["lig_mask"]).tolist())
+        out = {"val/loss": sum(losses) / len(losses)}
+        if rmsds:
+            r, c = torch.tensor(rmsds), torch.tensor(centroids)
+            out.update({"val/rmsd_median": r.median().item(), "val/rmsd<2A": (r < 2.0).float().mean().item()})
+            # Compare against the same number on a cross-docked set: see flow.centroid_error.
+            out["val/centroid_err_median"] = c.median().item()
+        if floors:
+            out["val/floor_median"] = torch.tensor(floors).median().item()
+        return out
+    finally:
+        model.train()
+        torch.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state_all(cuda_rng)
 
 
 def autocast(cfg: TrainConfig, device: torch.device) -> torch.autocast:
@@ -179,6 +198,20 @@ def main(argv: list[str] | None = None) -> None:
         step = state["step"]
     print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters, {len(train_ds)} train complexes")
 
+    # Keep the best-validation record across restarts in the same out_dir: a resumed run must not
+    # forget the best score it already found, and must not overwrite it with a worse one.
+    best_value = math.inf
+    best_path = out_dir / "best.pt"
+    best_json = out_dir / "best.json"
+    if best_path.exists() and best_json.exists():
+        try:
+            record = json.loads(best_json.read_text())
+            best_value = float(record["value"])
+            print(f"resuming best {record.get('metric')}={best_value:.4f} at step {record.get('step')}")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"warning: ignoring unreadable {best_json}: {exc}")
+    best_metric_warned = False
+
     log = open(out_dir / "log.jsonl", "a")  # noqa: SIM115
     tic = time.time()
     while step < cfg.max_steps:
@@ -209,6 +242,18 @@ def main(argv: list[str] | None = None) -> None:
                 log.write(json.dumps(val) + "\n")
                 log.flush()
                 print(val)
+                if cfg.best_metric and cfg.best_metric not in val and not best_metric_warned:
+                    print(f"warning: {cfg.best_metric!r} is not a validate() key; best.pt will not be saved")
+                    best_metric_warned = True
+                value = val.get(cfg.best_metric) if cfg.best_metric else None
+                if value is not None and step >= cfg.best_min_step and value < best_value:
+                    previous, best_value = best_value, value
+                    save(best_path, model, ema, opt, sched, step, cfg)
+                    tmp = best_json.with_suffix(".json.tmp")
+                    record = {"step": step, "metric": cfg.best_metric, "value": value, "path": "best.pt"}
+                    tmp.write_text(json.dumps(record))
+                    tmp.replace(best_json)
+                    print(f"[step {step}] new best {cfg.best_metric}={value:.4f} (was {previous:.4f}) -> {best_path}")
             if step % cfg.save_every == 0:
                 save(out_dir / f"step_{step}.pt", model, ema, opt, sched, step, cfg)
             if step >= cfg.max_steps:

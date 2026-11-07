@@ -3,6 +3,7 @@ import json
 import pytest
 import torch
 from rdkit import Chem
+from torch.utils.data import DataLoader
 
 from conftest import DUMMY
 from pocketdit import data, dock, train
@@ -29,6 +30,34 @@ def test_preprocess_train_sample(tmp_path):
     # The budget travels in the checkpoint, so docking reproduces the pocket that was trained on.
     ckpt = torch.load(run / "last.pt", map_location="cpu", weights_only=True)
     assert ckpt["config"]["crop"]["max_atoms"] == 128
+
+    # Checkpoint selection: best.pt is the min val/rmsd_median, in the same state-dict layout as
+    # last.pt (so docking loads it). Validation itself must be deterministic and leave the training
+    # RNG alone, or selecting the minimum validation score is picking noise.
+    best = json.loads((run / "best.json").read_text())
+    medians = [entry["val/rmsd_median"] for entry in logged if "val/rmsd_median" in entry]
+    assert (run / "best.pt").exists()
+    assert best["metric"] == "val/rmsd_median" and best["path"] == "best.pt" and best["step"] == 4
+    assert best["value"] == min(medians)
+    dock.load_model(run / "best.pt", torch.device("cpu"))
+
+    model, flow, crop = dock.load_model(run / "last.pt", torch.device("cpu"))
+    cfg = train.TrainConfig(val_num_sampled=4, flow=flow)
+    loader = DataLoader(data.ComplexDataset(cache, crop, train=False), batch_size=4, collate_fn=data.collate)
+    rng_before = torch.get_rng_state()
+    first = train.validate(model, loader, cfg, torch.device("cpu"))
+    assert torch.equal(torch.get_rng_state(), rng_before)  # the training RNG is put back
+    torch.manual_seed(999)  # a different global RNG state must not move the val numbers
+    assert train.validate(model, loader, cfg, torch.device("cpu")) == first
+    assert "val/rmsd_median" in first
+
+    # A restart must keep the best score it already found instead of resetting the record.
+    (run / "best.json").write_text(json.dumps({**best, "value": -1.0}))
+    train.main(["--train_dir", str(cache), "--val_dir", str(cache), "--out_dir", str(run),
+                "--resume", str(run / "last.pt"), "--max_steps", "8", "--batch_size", "4",
+                "--num_workers", "0", "--log_every", "2", "--val_every", "4",
+                "--val_num_sampled", "4", "--flow.num_steps", "3", "--crop.max_atoms", "128", *TINY])  # fmt: skip
+    assert json.loads((run / "best.json").read_text())["value"] == -1.0  # no later val beat it
 
     folder = DUMMY / "1G9V_RQ3"
     dock.main(["--ckpt", str(run / "last.pt"), "--protein", str(folder / "1G9V_RQ3_protein.pdb"),
