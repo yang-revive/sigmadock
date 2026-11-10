@@ -150,3 +150,36 @@ def test_a_ligand_over_the_fragment_cap_is_filed_as_a_failure(tmp_path):
     assert len(list((tmp_path / "plain").glob("*.pt"))) == 1  # the all-atom cache is not capped at 50
     assert not list((tmp_path / "frag").glob("*.pt"))
     assert "out of scope" in (tmp_path / "frag" / "failures.txt").read_text()
+
+
+def test_conformer_prior_end_to_end(tmp_path):
+    """Preprocess (templates on by default) -> train with --flow.prior conformer -> dock, and the
+    docked poses differ from one another; a cache made with --no_lig_template is refused."""
+    cache = tmp_path / "cache"
+    data.main(["--root", str(DUMMY), "--out", str(cache), "--workers", "1"])
+    item = torch.load(next(cache.glob("*.pt")), weights_only=True)
+    assert data.TEMPLATE_KEY in item and item[data.TEMPLATE_KEY].shape == item["lig_pos"].shape
+    assert item[data.TEMPLATE_KEY].mean(0).abs().max() < 1e-4  # centred
+
+    run = tmp_path / "run"
+    train.main(["--train_dir", str(cache), "--val_dir", str(cache), "--out_dir", str(run), "--max_steps", "4",
+                "--batch_size", "4", "--num_workers", "0", "--log_every", "2", "--val_every", "4",
+                "--val_num_sampled", "4", "--flow.num_steps", "3", "--flow.prior", "conformer", *TINY])  # fmt: skip
+    ckpt = torch.load(run / "last.pt", map_location="cpu", weights_only=True)
+    assert ckpt["config"]["flow"]["prior"] == "conformer"
+
+    folder = DUMMY / "1G9V_RQ3"
+    dock.main(["--ckpt", str(run / "last.pt"), "--protein", str(folder / "1G9V_RQ3_protein.pdb"),
+               "--ligand", str(folder / "1G9V_RQ3_ligand.sdf"), "--num_samples", "3",
+               "--out_dir", str(tmp_path / "docked")])  # fmt: skip
+    poses = [m for m in Chem.SDMolSupplier(str(tmp_path / "docked" / "1G9V_RQ3__1G9V_RQ3_ligand.sdf")) if m]
+    assert len(poses) == 3
+    xyz = [m.GetConformer().GetPositions() for m in poses]
+    assert all(((xyz[i] - xyz[j]) ** 2).sum(1).mean() ** 0.5 > 1.0 for i in range(3) for j in range(i))
+
+    bare = tmp_path / "bare"
+    data.main(["--root", str(DUMMY), "--out", str(bare), "--workers", "1", "--no_lig_template"])
+    assert data.TEMPLATE_KEY not in torch.load(next(bare.glob("*.pt")), weights_only=True)
+    with pytest.raises(ValueError, match="lig_template"):
+        train.main(["--train_dir", str(bare), "--out_dir", str(tmp_path / "run2"), "--max_steps", "1",
+                    "--num_workers", "0", "--flow.prior", "conformer", *TINY])  # fmt: skip

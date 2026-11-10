@@ -15,6 +15,11 @@ Re-docking a crystal ligand with the default hands the model the bound geometry,
 ``--template etkdg``. Each pose then also records ``max_joint_dev``, the most any cut bond is
 stretched or squashed against the template (the one length nothing holds rigid).
 
+A conformer-prior checkpoint (``--flow.prior conformer``) starts every sample from a rigidly placed
+conformer of the query. Its ``--template`` defaults to ``etkdg`` -- the geometry it was trained to
+start from, and the only one inference really has -- so re-docking a crystal ligand does not leak
+the bound conformation into x_0; ``--template input`` overrides.
+
 The pocket budget and the prior come from the checkpoint, so docking reproduces the pocket the
 model was trained on without having to repeat any flags. A reference ligand is the better input of
 the two: ``--center`` gives a point, and the pocket then has to be a ball around it (see
@@ -34,7 +39,15 @@ from rdkit.Chem import rdMolAlign
 from rdkit.Geometry import Point3D
 
 from pocketdit.chem import featurize_complex, featurize_fragments, load_ligand
-from pocketdit.data import PocketCrop, collate, complex_name, crop_pocket, index_from_csv, to_device
+from pocketdit.data import (
+    TEMPLATE_KEY,
+    PocketCrop,
+    collate,
+    complex_name,
+    crop_pocket,
+    index_from_csv,
+    to_device,
+)
 from pocketdit.flow import FlowConfig, sample
 from pocketdit.fragment import fragment
 from pocketdit.model import ModelConfig, PocketDiT
@@ -73,8 +86,13 @@ def dock(
     pocket_cutoff: float,
     center_margin: float,
     device: torch.device,
-    template: str = "input",
+    template: str | None = None,
 ) -> list[Chem.Mol]:
+    """``template`` is "input" or "etkdg"; None picks "etkdg" for a conformer prior and "input" otherwise."""
+    if template is None:
+        template = "etkdg" if flow.prior == "conformer" else "input"
+    if template not in ("input", "etkdg"):
+        raise ValueError(f"template must be 'input' or 'etkdg', got {template!r}")
     mol = load_ligand(ligand)
     explicit_center = ref is None and center is not None
     if ref is not None:
@@ -90,14 +108,12 @@ def dock(
     item = featurize_complex(protein, mol, ref_pos, pocket_cutoff=pocket_cutoff + margin)
     item = crop_pocket(item, replace(crop, cutoff=crop.cutoff + margin, core_cutoff=crop.core_cutoff + margin))
     frag, start = None, None
+    if flow.fragments or flow.prior == "conformer":
+        start = mol.GetConformer().GetPositions() if template == "input" else embed_template(mol)
+    if flow.prior == "conformer":
+        item[TEMPLATE_KEY] = torch.from_numpy((start - start.mean(0)).astype(np.float32))
     if flow.fragments:
         frag = fragment(mol, selection="compact")
-        if template == "input":
-            start = mol.GetConformer().GetPositions()
-        elif template == "etkdg":
-            start = embed_template(mol)
-        else:
-            raise ValueError(f"template must be 'input' or 'etkdg', got {template!r}")
         item.update(featurize_fragments(mol, frag, start))
     batch = to_device(collate([item] * num_samples), device)
     poses = sample(model, batch, flow, num_steps).cpu().numpy()
@@ -134,9 +150,10 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument(
         "--template",
-        default="input",
+        default=None,
         choices=("input", "etkdg"),
-        help="fragment-mode checkpoints: internal geometry from the input conformer or a fresh ETKDG one",
+        help="internal geometry the fragments / the conformer prior start from: the input conformer or a fresh "
+        "ETKDG one (default: etkdg for a conformer-prior checkpoint, input for a fragment one)",
     )
     p.add_argument("--no_ema", action="store_true")
     p.add_argument("--seed", type=int, default=0)

@@ -465,10 +465,19 @@ def embed_template(mol: Chem.Mol, seed: int = 0xC0FFEE) -> np.ndarray:
     if probe.GetNumConformers():
         Chem.AssignStereochemistryFrom3D(probe)
     probe = Chem.AddHs(probe)
+    # Plain ETKDG first; when it gives up (macrocycles, crowded fused systems -- 3 of 819 val
+    # ligands) retry from random coordinates, RDKit's own remedy, with many more attempts.
     if AllChem.EmbedMolecule(probe, randomSeed=seed) != 0:
-        raise ValueError("ETKDG could not embed a template conformer")
-    probe = Chem.RemoveHs(probe)
-    return probe.GetConformer().GetPositions().astype(np.float64)
+        params = AllChem.ETKDGv3()
+        params.randomSeed = seed
+        params.useRandomCoords = True
+        params.maxIterations = 2000
+        if AllChem.EmbedMolecule(probe, params) != 0:
+            raise ValueError("ETKDG could not embed a template conformer")
+    # AddHs appends the hydrogens after the original atoms, so the first n rows are the heavy atoms
+    # in ``mol``'s order. (RemoveHs would keep a hydrogen that defines a double bond's stereo and
+    # hand back n + 1 atoms, which a 43-atom PDBBind ligand did.)
+    return probe.GetConformer().GetPositions()[: mol.GetNumAtoms()].astype(np.float64)
 
 
 def load_template(mol: Chem.Mol, path: str | Path) -> np.ndarray:

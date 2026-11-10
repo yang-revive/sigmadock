@@ -1,8 +1,20 @@
 """Flow matching on ligand atom coordinates (Å), with the pocket held fixed.
 
-Path:      x_t = (1 - t) x_0 + t x_1,   x_0 ~ N(pocket centre, prior_std² I),  t ∈ [0, 1] (1 = data)
+Path:      x_t = (1 - t) x_0 + t x_1,   t ∈ [0, 1] (1 = data)
+Prior:     "atoms"      x_0 ~ N(pocket centre, prior_std² I), every atom independent
+           "conformer"  x_0 = R · template + T + ε,  R ~ uniform SO(3), T ~ N(pocket centre,
+                        prior_trans_std² I), ε ~ N(0, prior_atom_std² I): an ETKDG conformer of
+                        the ligand, placed rigidly at random in the pocket (``sample_conformer_prior``)
 Model:     predicts x̂_1 = E[x_1 | x_t]; the velocity is v = (x̂_1 - x_t) / (1 - t)
 Sampling:  Euler steps x ← x + Δt · v from t = 0 to 1 (the last step lands exactly on x̂_1).
+
+Why the conformer prior exists. With independent atoms, x_0 carries almost no randomness in the
+directions that separate alternative poses -- a rigid turn or a different conformer moves every atom
+coherently, while the per-atom noise averages out over N atoms (the centroid of x_0 is within
+std / sqrt(N) of the centre, 0.8 Å for 25 atoms). The model then learns E[x_1 | pocket] at small t
+and the deterministic ODE only refines it: every draw gives the same answer, and on the training
+set that answer is memorised. A randomly rotated conformer starts every draw in a different basin,
+so the flow has to carry different x_0 to different x_1 and the posterior's modes survive.
 
 The model is translation-equivariant by construction (the trunk sees only distances, the head only
 relative vectors), so absolute coordinates never reach it and the pocket centre enters through this
@@ -38,7 +50,10 @@ from pocketdit.rigid import GAUGE_FULL
 
 @dataclass
 class FlowConfig:
-    prior_std: float = 4.0  # Å, isotropic Gaussian prior around the pocket centre
+    prior: str = "atoms"  # "atoms" (independent Gaussian atoms) or "conformer" (rigidly placed ETKDG conformer)
+    prior_std: float = 4.0  # Å, "atoms": isotropic Gaussian prior around the pocket centre
+    prior_trans_std: float = 2.0  # Å, "conformer": spread of the conformer's centroid around the pocket centre
+    prior_atom_std: float = 0.5  # Å, "conformer": independent noise on top of the placed conformer
     center_noise: float = 1.0  # Å, jitter of the prior centre during training
     sample_center_noise: float = 0.25  # Å, the same jitter at sampling time
     dist_loss_weight: float = 1.0  # auxiliary loss on short intra-ligand distances
@@ -49,6 +64,9 @@ class FlowConfig:
     fragments: bool = False
     rot_loss: str = "chordal"  # "chordal" |R̂ - R|²_F = 8 sin²(θ/2), or "geodesic" θ²
     rot_loss_weight: float = 1.0  # chordal ≈ 2θ², so 1.0 weighs a turn like ~1.7 Å of radius of gyration
+    # Fragment mode only: weight of the per-atom MSD of the assembled pose (Å², the all-atom loss). The
+    # per-fragment terms weigh a 2-atom methoxy like a 10-atom ring; this one weighs atoms, as the RMSD does.
+    coord_loss_weight: float = 0.0
 
 
 def sample_prior(batch: dict, std: float, center_noise: float = 0.0) -> torch.Tensor:
@@ -68,6 +86,40 @@ def sample_prior(batch: dict, std: float, center_noise: float = 0.0) -> torch.Te
     return x0 * batch["lig_mask"].unsqueeze(-1)
 
 
+def sample_conformer_prior(
+    batch: dict, trans_std: float, atom_std: float, center_noise: float = 0.0
+) -> torch.Tensor:
+    """x_0: the ligand's ETKDG template, rotated uniformly at random, put near the pocket centre.
+
+    ``batch["lig_template"]`` is the conformer (``data.ligand_template``), re-centred here on the
+    real atoms so padding cannot shift it. The rotation is about that centroid, the centroid goes to
+    the (jittered) pocket centre plus N(0, trans_std²), and ``atom_std`` adds independent noise so
+    the prior has full support -- small enough that bonds are still bonds in x_0.
+    """
+    if "lig_template" not in batch:
+        raise KeyError("the conformer prior needs batch['lig_template']; re-run pocketdit.data (see data.ligand_template)")
+    mask = batch["lig_mask"].unsqueeze(-1).float()
+    tpl = batch["lig_template"] * mask
+    tpl = (tpl - tpl.sum(1, keepdim=True) / mask.sum(1, keepdim=True).clamp(min=1)) * mask
+    center = batch["pocket_com"]
+    if center_noise > 0:
+        center = center + center_noise * torch.randn_like(center)
+    rot = so3.random_rotation(tpl.shape[0], device=tpl.device, dtype=tpl.dtype)  # [B, 3, 3]
+    trans = center + trans_std * torch.randn_like(center)
+    x0 = tpl @ rot.transpose(-1, -2) + trans[:, None] + atom_std * torch.randn_like(tpl)
+    return x0 * mask
+
+
+def draw_prior(batch: dict, cfg: FlowConfig, train: bool) -> torch.Tensor:
+    """x_0 for the configured prior, with the training or the sampling jitter of the centre."""
+    noise = cfg.center_noise if train else cfg.sample_center_noise
+    if cfg.prior == "conformer":
+        return sample_conformer_prior(batch, cfg.prior_trans_std, cfg.prior_atom_std, noise)
+    if cfg.prior == "atoms":
+        return sample_prior(batch, cfg.prior_std, noise)
+    raise ValueError(f"FlowConfig.prior must be 'atoms' or 'conformer', got {cfg.prior!r}")
+
+
 def _pairwise_dist(x: torch.Tensor) -> torch.Tensor:
     """Pairwise distances that stay differentiable on the diagonal."""
     return ((x[:, :, None] - x[:, None]).pow(2).sum(-1) + 1e-8).sqrt()
@@ -79,7 +131,7 @@ def flow_matching_loss(model: PocketDiT, batch: dict, cfg: FlowConfig) -> tuple[
     x1, mask = batch["lig_pos"], batch["lig_mask"]
     m = mask.float()
     t = torch.rand(x1.shape[0], device=x1.device)
-    x0 = sample_prior(batch, cfg.prior_std, cfg.center_noise)
+    x0 = draw_prior(batch, cfg, train=True)
     xt = (1 - t)[:, None, None] * x0 + t[:, None, None] * x1
     x1_hat = model(batch, xt, t).float()
 
@@ -109,7 +161,7 @@ def sample(model: PocketDiT, batch: dict, cfg: FlowConfig, num_steps: int | None
     if cfg.fragments:
         return sample_fragments(model, batch, cfg, num_steps)
     steps = num_steps or cfg.num_steps
-    x = sample_prior(batch, cfg.prior_std, cfg.sample_center_noise)
+    x = draw_prior(batch, cfg, train=False)
     h_p = model.encode_pocket(batch)
     ts = torch.linspace(0.0, 1.0, steps + 1, device=x.device)
     for i in range(steps):
@@ -217,7 +269,7 @@ def fragment_loss(model: PocketDiT, batch: dict, cfg: FlowConfig) -> tuple[torch
     dist = (d_err * pairs).sum((1, 2)) / pairs.sum((1, 2)).clamp(min=1)
     dist = dist * (t > cfg.dist_loss_t_min)
 
-    loss = (trans + cfg.rot_loss_weight * rot + cfg.dist_loss_weight * dist).mean()
+    loss = (trans + cfg.rot_loss_weight * rot + cfg.dist_loss_weight * dist + cfg.coord_loss_weight * coord).mean()
     metrics = {
         "loss": loss.item(),
         "trans_mse": trans.mean().item(),

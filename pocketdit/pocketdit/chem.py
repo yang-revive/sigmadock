@@ -20,6 +20,10 @@ from pocketdit.rigid import fragment_targets, gauge_of
 # Vocabularies. Anything not listed maps to the last index ("other / unknown").
 # --------------------------------------------------------------------------------------
 ELEMENTS = ["C", "N", "O", "S", "P", "F", "Cl", "Br", "I", "B", "Se", "Si"]
+# van der Waals radii (Å) indexed like the element feature, the last entry for "other". RDKit's table,
+# which is the one PoseBusters' clash check uses: it calls a clash at d < 0.75 * (r_i + r_j), i.e. at
+# 2.33 Å for O-O, 2.44 Å for C-O, 2.55 Å for C-C.
+VDW_RADII = tuple(Chem.GetPeriodicTable().GetRvdw(e) for e in ELEMENTS) + (2.0,)
 RESIDUES = [
     "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
     "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",

@@ -16,6 +16,23 @@ Fragment mode (``forward_fragments``) runs the very same trunk and head on the p
 from one rigid transform per fragment, and turns the per-atom displacements into a force and a
 torque per fragment -- the rigid motion that best explains them (``rigid_motion``). The predicted
 transform is ``(exp(omega) R_t, T_t + v)``, equivariant for the same reason as x̂_1.
+
+Ligand-pocket geometry (``ModelConfig.lp_geometry``):
+
+    legacy      one uniform RBF on 0-24 Å, every pocket atom in every cross-attention and in the
+                head's mean -- the original model, kept bit-for-bit.
+    short       a ligand atom sees only the pocket atoms within ``lp_short_cutoff`` (5 Å, flat to
+                4 Å), on a fine distance grid, on the PoseBusters scale d / (r_vdw + r_vdw), and on
+                which side of each pocket atom's surface it is. Everything farther away reaches it
+                only through what those pocket atoms (pocket encoder) and the other ligand atoms
+                (self-attention) know. A learned null key keeps an atom with nothing in reach finite.
+                The head pushes along the line to each pocket atom in reach and along that atom's
+                surface vectors -- the direction a relay through an invariant token could not carry.
+    short+long  that plus a coarse channel to ``lp_long_cutoff`` (12 Å) in the attention and in a
+                separate, distance-weighted head term.
+
+``pair_film`` conditions the pair features on t (a distance means something different at every t
+of the flow); ``dropout`` is residual dropout in the trunk and the pocket encoder.
 """
 
 from __future__ import annotations
@@ -28,10 +45,21 @@ import torch.nn.functional as F
 from torch import nn
 
 from pocketdit import so3
-from pocketdit.chem import LIG_FEATURE_SIZES, NUM_BOND_TYPES, NUM_SPD, POCKET_FEATURE_SIZES
+from pocketdit.chem import LIG_FEATURE_SIZES, NUM_BOND_TYPES, NUM_SPD, POCKET_FEATURE_SIZES, VDW_RADII
+from pocketdit.data import SURFACE_SCALES
 from pocketdit.rigid import GAUGE_AXIS, GAUGE_FULL
 
 INERTIA_DAMPING = 0.05  # Å², added to every fragment's inertia before it is inverted, see rigid_motion
+LP_GEOMETRIES = ("legacy", "short", "short+long")
+#: Short ligand-pocket channel, Gaussian centres as (start, stop, step) with sigma = step. Fine where
+#: a contact is decided -- PoseBusters' clash line at 2.33-2.62 Å, hydrogen bonds at 2.6-3.2, van der
+#: Waals contacts at 3.3-4.2 -- coarser below 2 Å, which never occurs in a crystal pose (the pocket
+#: has no ions) and only has to say how deep an overlap is.
+SHORT_GRID = ((0.4, 1.6, 0.4), (2.0, 4.6, 0.2))
+#: The same pair on the PoseBusters scale d / (r_vdw_i + r_vdw_k), on which every element pair clashes
+#: below 0.75 -- where one raw distance is a hydrogen bond for N-O and a clash for C-C.
+VDW_GRID = ((0.4, 0.6, 0.1), (0.65, 1.1, 0.05), (1.2, 1.6, 0.1))
+LONG_STEP = 0.75  # Å, spacing (and width) of the coarse channel
 
 
 @dataclass
@@ -45,7 +73,14 @@ class ModelConfig:
     head_hidden: int = 64  # hidden size of the geometric output head
     num_rbf: int = 32
     lig_rbf_max: float = 20.0  # Å
-    cross_rbf_max: float = 24.0  # Å
+    cross_rbf_max: float = 24.0  # Å; the pocket encoder's range, and the ligand-pocket one under "legacy"
+    lp_geometry: str = "legacy"  # one of LP_GEOMETRIES, see the module docstring
+    lp_short_flat: float = 4.0  # Å, the short channel is at full weight up to here ...
+    lp_short_cutoff: float = 5.0  # Å, ... and gone from here on
+    lp_long_flat: float = 10.0  # Å, the same for the coarse channel of "short+long"
+    lp_long_cutoff: float = 12.0  # Å
+    pair_film: bool = False  # scale and shift the pair features by a function of t
+    dropout: float = 0.0  # residual dropout in the trunk and the pocket encoder
 
 
 # --------------------------------------------------------------------------------------
@@ -59,6 +94,30 @@ class RBF(nn.Module):
 
     def forward(self, d: torch.Tensor) -> torch.Tensor:
         return torch.exp(self.coeff * (d.unsqueeze(-1) - self.mu) ** 2)
+
+
+class GridRBF(nn.Module):
+    """Gaussians at explicit centres, given as ``(start, stop, step)`` segments, each as wide as its step."""
+
+    def __init__(self, segments: tuple[tuple[float, float, float], ...]) -> None:
+        super().__init__()
+        mu, sigma = [], []
+        for start, stop, step in segments:
+            n = int(round((stop - start) / step)) + 1
+            mu += [start + i * step for i in range(n)]
+            sigma += [step] * n
+        self.num = len(mu)
+        self.register_buffer("mu", torch.tensor(mu), persistent=False)
+        self.register_buffer("sigma", torch.tensor(sigma), persistent=False)
+
+    def forward(self, d: torch.Tensor) -> torch.Tensor:
+        return torch.exp(-0.5 * ((d.unsqueeze(-1) - self.mu) / self.sigma) ** 2)
+
+
+def envelope(d: torch.Tensor, flat: float, cutoff: float) -> torch.Tensor:
+    """1 up to ``flat``, a cosine down to 0 at ``cutoff``, 0 beyond: a cutoff without a step in it."""
+    u = ((d - flat) / (cutoff - flat)).clamp(0.0, 1.0)
+    return 0.5 * (1 + torch.cos(math.pi * u))
 
 
 class TimeEmbed(nn.Module):
@@ -122,17 +181,22 @@ def chirality_feature(x: torch.Tensor, nbrs: torch.Tensor, sign: torch.Tensor) -
 # --------------------------------------------------------------------------------------
 # Pocket encoder (static: does not depend on t or the ligand pose)
 # --------------------------------------------------------------------------------------
+def residual_dropout(p: float) -> nn.Module:
+    return nn.Dropout(p) if p > 0 else nn.Identity()
+
+
 class EncoderBlock(nn.Module):
-    def __init__(self, dim: int, heads: int, mlp_ratio: float) -> None:
+    def __init__(self, dim: int, heads: int, mlp_ratio: float, dropout: float = 0.0) -> None:
         super().__init__()
         self.norm1, self.norm2 = nn.LayerNorm(dim), nn.LayerNorm(dim)
         self.attn = Attention(dim, heads)
         self.mlp = Mlp(dim, int(dim * mlp_ratio))
+        self.drop = residual_dropout(dropout)
 
     def forward(self, h: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
         x = self.norm1(h)
-        h = h + self.attn(x, x, bias)
-        return h + self.mlp(self.norm2(h))
+        h = h + self.drop(self.attn(x, x, bias))
+        return h + self.drop(self.mlp(self.norm2(h)))
 
 
 class PocketEncoder(nn.Module):
@@ -141,11 +205,20 @@ class PocketEncoder(nn.Module):
         self.embed = nn.ModuleList(nn.Embedding(n, cfg.dim) for n in POCKET_FEATURE_SIZES)
         self.rbf = RBF(num_rbf, cfg.cross_rbf_max)
         self.bias = nn.ModuleList(nn.Linear(num_rbf, cfg.heads) for _ in range(cfg.pocket_depth))
-        self.blocks = nn.ModuleList(EncoderBlock(cfg.dim, cfg.heads, cfg.mlp_ratio) for _ in range(cfg.pocket_depth))
+        self.blocks = nn.ModuleList(
+            EncoderBlock(cfg.dim, cfg.heads, cfg.mlp_ratio, cfg.dropout) for _ in range(cfg.pocket_depth)
+        )
         self.norm = nn.LayerNorm(cfg.dim)
+        # How exposed each atom is (the lengths of its surface vectors), so a token can tell a ligand
+        # atom in reach whether it sits on a wall, in a crevice or on a tip.
+        self.exposure = nn.Linear(len(SURFACE_SCALES), cfg.dim) if cfg.lp_geometry != "legacy" else None
 
-    def forward(self, feat: torch.Tensor, pos: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, feat: torch.Tensor, pos: torch.Tensor, mask: torch.Tensor, surface: torch.Tensor | None = None
+    ) -> torch.Tensor:
         h = sum(emb(feat[..., i]) for i, emb in enumerate(self.embed))
+        if self.exposure is not None:
+            h = h + self.exposure(surface.norm(dim=-1))
         rbf = self.rbf(torch.cdist(pos, pos))  # [B, M, M, R]
         key_pad = ~mask[:, None, None, :]
         for blk, proj in zip(self.blocks, self.bias, strict=True):
@@ -157,7 +230,9 @@ class PocketEncoder(nn.Module):
 # Ligand trunk
 # --------------------------------------------------------------------------------------
 class DiTBlock(nn.Module):
-    def __init__(self, dim: int, heads: int, mlp_ratio: float, pair_dim: int) -> None:
+    def __init__(
+        self, dim: int, heads: int, mlp_ratio: float, pair_dim: int, dropout: float = 0.0, null_key: bool = False
+    ) -> None:
         super().__init__()
         self.norm1, self.norm2, self.norm3 = (nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6) for _ in range(3))
         self.self_attn = Attention(dim, heads)
@@ -168,40 +243,68 @@ class DiTBlock(nn.Module):
         self.ada = nn.Sequential(nn.SiLU(), nn.Linear(dim, 9 * dim))
         nn.init.zeros_(self.ada[-1].weight)
         nn.init.zeros_(self.ada[-1].bias)
+        self.drop = residual_dropout(dropout)
+        # Per-head logit of the null key (the last context token), for when no pocket atom is in reach.
+        self.null_bias = nn.Parameter(torch.zeros(heads)) if null_key else None
 
     def forward(
         self,
         x: torch.Tensor,  # [B, N, D] ligand tokens
         c: torch.Tensor,  # [B, D] time conditioning
-        h_p: torch.Tensor,  # [B, M, D] pocket tokens
+        h_p: torch.Tensor,  # [B, M, D] pocket tokens, [B, M + 1, D] with the null key last
         z_ll: torch.Tensor,  # [B, N, N, P]
         z_lp: torch.Tensor,  # [B, N, M, P]
         lig_pad: torch.Tensor,  # [B, 1, 1, N] True = padding
         poc_pad: torch.Tensor,  # [B, 1, 1, M]
+        reach: torch.Tensor | None = None,  # [B, 1, N, M] log of the reach envelope, -inf out of reach
     ) -> torch.Tensor:
         s1, a1, g1, s2, a2, g2, s3, a3, g3 = self.ada(c).chunk(9, dim=-1)
         h = modulate(self.norm1(x), s1, a1)
-        x = x + g1.unsqueeze(1) * self.self_attn(h, h, head_bias(self.ll_bias, z_ll, lig_pad))
+        x = x + g1.unsqueeze(1) * self.drop(self.self_attn(h, h, head_bias(self.ll_bias, z_ll, lig_pad)))
         h = modulate(self.norm2(x), s2, a2)
-        x = x + g2.unsqueeze(1) * self.cross_attn(h, h_p, head_bias(self.lp_bias, z_lp, poc_pad))
-        return x + g3.unsqueeze(1) * self.mlp(modulate(self.norm3(x), s3, a3))
+        bias = head_bias(self.lp_bias, z_lp, poc_pad)
+        if reach is not None:
+            bias = bias + reach
+        if self.null_bias is not None:
+            null = self.null_bias.view(1, -1, 1, 1).expand(*bias.shape[:3], 1)
+            bias = torch.cat([bias, null.to(bias.dtype)], dim=-1)
+        x = x + g2.unsqueeze(1) * self.drop(self.cross_attn(h, h_p, bias))
+        return x + g3.unsqueeze(1) * self.drop(self.mlp(modulate(self.norm3(x), s3, a3)))
 
 
 class GeometricHead(nn.Module):
     """Equivariant update  Δx_i = mean_j w_ij r_ij + mean_k w_ik r_ik  (ligand j, pocket k).
 
     w are invariant scalars from token and pair features; r are soft unit vectors x_i - x_j.
+
+    With a non-legacy ``geometry`` the pocket term is local instead: only the pocket atoms in reach
+    (the short envelope f) push, each along the line to it and along its surface vectors s_k,
+
+        Σ_k f_ik (w_ik r_ik + Σ_s u_iks s_ks) / (1 + Σ_k f_ik),
+
+    normalised by the number in reach rather than by the whole pocket, so that one clash is not
+    averaged against ~240 atoms that have nothing to do with it. "short+long" adds a separate
+    distance-weighted central term over the coarse envelope, normalised the same way.
     """
 
-    def __init__(self, dim: int, pair_dim: int, hidden: int) -> None:
+    def __init__(self, dim: int, pair_dim: int, hidden: int, geometry: str = "legacy") -> None:
         super().__init__()
+        self.geometry = geometry
+        n_lp = 1 if geometry == "legacy" else 1 + len(SURFACE_SCALES)  # w, then one u per surface vector
         self.norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.ada = nn.Sequential(nn.SiLU(), nn.Linear(dim, 2 * dim))
         self.q_ll, self.k_ll, self.z_ll = nn.Linear(dim, hidden), nn.Linear(dim, hidden), nn.Linear(pair_dim, hidden)
         self.q_lp, self.k_lp, self.z_lp = nn.Linear(dim, hidden), nn.Linear(dim, hidden), nn.Linear(pair_dim, hidden)
         self.w_ll = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, 1))
-        self.w_lp = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, 1))
-        for layer in (self.ada[-1], self.w_ll[-1], self.w_lp[-1]):
+        self.w_lp = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, n_lp))
+        last = [self.ada[-1], self.w_ll[-1], self.w_lp[-1]]
+        if geometry == "short+long":
+            self.q_far, self.k_far, self.z_far = (
+                nn.Linear(dim, hidden), nn.Linear(dim, hidden), nn.Linear(pair_dim, hidden)
+            )  # fmt: skip
+            self.w_far = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, 1))
+            last.append(self.w_far[-1])
+        for layer in last:
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
 
@@ -209,18 +312,35 @@ class GeometricHead(nn.Module):
     def _soft_unit(v: torch.Tensor) -> torch.Tensor:
         return v / (v.norm(dim=-1, keepdim=True) + 1.0)
 
-    def forward(self, h, c, h_p, z_ll, z_lp, x, x_p, lig_mask, poc_mask) -> torch.Tensor:
+    def forward(self, h, c, h_p, z_ll, z_lp, x, x_p, lig_mask, poc_mask, geo: dict | None = None) -> torch.Tensor:
         shift, scale = self.ada(c).chunk(2, dim=-1)
         h = modulate(self.norm(h), shift, scale)
+        if geo is None:
+            w_ll = self.w_ll(self.q_ll(h)[:, :, None] * self.k_ll(h)[:, None] + self.z_ll(z_ll)).squeeze(-1)
+            w_lp = self.w_lp(self.q_lp(h)[:, :, None] * self.k_lp(h_p)[:, None] + self.z_lp(z_lp)).squeeze(-1)
+            w_ll = w_ll.float() * lig_mask[:, None, :]
+            w_lp = w_lp.float() * poc_mask[:, None, :]
+            r_ll = self._soft_unit(x[:, :, None] - x[:, None])  # [B, N, N, 3]
+            r_lp = self._soft_unit(x[:, :, None] - x_p[:, None])  # [B, N, M, 3]
+            n_l = lig_mask.sum(1).clamp(min=1)[:, None, None]
+            n_p = poc_mask.sum(1).clamp(min=1)[:, None, None]
+            return (w_ll.unsqueeze(-1) * r_ll).sum(2) / n_l + (w_lp.unsqueeze(-1) * r_lp).sum(2) / n_p
+
         w_ll = self.w_ll(self.q_ll(h)[:, :, None] * self.k_ll(h)[:, None] + self.z_ll(z_ll)).squeeze(-1)
-        w_lp = self.w_lp(self.q_lp(h)[:, :, None] * self.k_lp(h_p)[:, None] + self.z_lp(z_lp)).squeeze(-1)
         w_ll = w_ll.float() * lig_mask[:, None, :]
-        w_lp = w_lp.float() * poc_mask[:, None, :]
-        r_ll = self._soft_unit(x[:, :, None] - x[:, None])  # [B, N, N, 3]
+        r_ll = self._soft_unit(x[:, :, None] - x[:, None])
+        out = (w_ll.unsqueeze(-1) * r_ll).sum(2) / lig_mask.sum(1).clamp(min=1)[:, None, None]
+
         r_lp = self._soft_unit(x[:, :, None] - x_p[:, None])  # [B, N, M, 3]
-        n_l = lig_mask.sum(1).clamp(min=1)[:, None, None]
-        n_p = poc_mask.sum(1).clamp(min=1)[:, None, None]
-        return (w_ll.unsqueeze(-1) * r_ll).sum(2) / n_l + (w_lp.unsqueeze(-1) * r_lp).sum(2) / n_p
+        f = geo["f_short"]  # [B, N, M], 0 on padded pocket atoms
+        wu = self.w_lp(self.q_lp(h)[:, :, None] * self.k_lp(h_p)[:, None] + self.z_lp(z_lp)).float()
+        push = wu[..., :1] * r_lp + torch.einsum("bnms,bmsc->bnmc", wu[..., 1:], geo["surface"].float())
+        out = out + (f.unsqueeze(-1) * push).sum(2) / (1 + f.sum(2, keepdim=True))
+        if geo.get("f_long") is not None:
+            f = geo["f_long"]
+            w = self.w_far(self.q_far(h)[:, :, None] * self.k_far(h_p)[:, None] + self.z_far(z_lp)).float()
+            out = out + (f.unsqueeze(-1) * w * r_lp).sum(2) / (1 + f.sum(2, keepdim=True))
+        return out
 
 
 # --------------------------------------------------------------------------------------
@@ -296,6 +416,9 @@ def rigid_motion(
 class PocketDiT(nn.Module):
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
+        if cfg.lp_geometry not in LP_GEOMETRIES:
+            raise ValueError(f"lp_geometry must be one of {LP_GEOMETRIES}, got {cfg.lp_geometry!r}")
+        local = cfg.lp_geometry != "legacy"
         self.cfg = cfg
         self.pocket_encoder = PocketEncoder(cfg)
         self.lig_embed = nn.ModuleList(nn.Embedding(n, cfg.dim) for n in LIG_FEATURE_SIZES)
@@ -303,16 +426,37 @@ class PocketDiT(nn.Module):
         self.time_embed = TimeEmbed(cfg.dim)
         # pair features
         self.ll_rbf = RBF(cfg.num_rbf, cfg.lig_rbf_max)
-        self.lp_rbf = RBF(cfg.num_rbf, cfg.cross_rbf_max)
+        self.lp_rbf = None if local else RBF(cfg.num_rbf, cfg.cross_rbf_max)
         self.ll_dist = Mlp2(cfg.num_rbf, cfg.pair_dim)
-        self.lp_dist = Mlp2(cfg.num_rbf, cfg.pair_dim)
+        self.lp_dist = None if local else Mlp2(cfg.num_rbf, cfg.pair_dim)
         self.bond_embed = nn.Embedding(NUM_BOND_TYPES, cfg.pair_dim)
         self.spd_embed = nn.Embedding(NUM_SPD, cfg.pair_dim)
-        self.blocks = nn.ModuleList(DiTBlock(cfg.dim, cfg.heads, cfg.mlp_ratio, cfg.pair_dim) for _ in range(cfg.depth))
-        self.head = GeometricHead(cfg.dim, cfg.pair_dim, cfg.head_hidden)
+        self.blocks = nn.ModuleList(
+            DiTBlock(cfg.dim, cfg.heads, cfg.mlp_ratio, cfg.pair_dim, cfg.dropout, null_key=local)
+            for _ in range(cfg.depth)
+        )
+        self.head = GeometricHead(cfg.dim, cfg.pair_dim, cfg.head_hidden, cfg.lp_geometry)
+        # Everything below is created only when used, so a legacy model has the original parameters
+        # in the original order (same initialisation under a seed, old checkpoints load strictly).
+        if local:
+            self.short_rbf, self.vdw_rbf = GridRBF(SHORT_GRID), GridRBF(VDW_GRID)
+            self.short_dist = Mlp2(self.short_rbf.num + self.vdw_rbf.num + len(SURFACE_SCALES), cfg.pair_dim)
+            self.register_buffer("vdw", torch.tensor(VDW_RADII), persistent=False)
+            self.null_token = nn.Parameter(torch.zeros(cfg.dim))
+        if cfg.lp_geometry == "short+long":
+            self.long_rbf = GridRBF(((0.0, cfg.lp_long_cutoff, LONG_STEP),))
+            self.long_dist = Mlp2(self.long_rbf.num, cfg.pair_dim)
+        if cfg.pair_film:
+            self.film_ll, self.film_lp = nn.Linear(cfg.dim, 2 * cfg.pair_dim), nn.Linear(cfg.dim, 2 * cfg.pair_dim)
+            for layer in (self.film_ll, self.film_lp):  # zero: starts as the unconditioned model
+                nn.init.zeros_(layer.weight)
+                nn.init.zeros_(layer.bias)
 
     def encode_pocket(self, batch: dict) -> torch.Tensor:
-        return self.pocket_encoder(batch["poc_feat"], batch["poc_pos"], batch["poc_mask"])
+        surface = batch.get("poc_surface")
+        if self.cfg.lp_geometry != "legacy" and surface is None:
+            raise KeyError("lp_geometry != 'legacy' needs batch['poc_surface'] (made by data.crop_pocket)")
+        return self.pocket_encoder(batch["poc_feat"], batch["poc_pos"], batch["poc_mask"], surface)
 
     def forward(self, batch: dict, x_t: torch.Tensor, t: torch.Tensor, h_p: torch.Tensor | None = None) -> torch.Tensor:
         """Predict the clean ligand pose x̂_1 [B, N, 3] (Å) from the noisy pose x_t at time t [B]."""
@@ -336,6 +480,32 @@ class PocketDiT(nn.Module):
             omega, force = rigid_motion(delta.float(), x_t.float(), rot, trans, batch)
             return so3.exp(omega) @ rot, trans + force
 
+    def lp_pair_features(self, batch: dict, x_t: torch.Tensor) -> tuple[torch.Tensor, dict, torch.Tensor]:
+        """Ligand-pocket pair features of the local geometries, their envelopes, and the attention reach.
+
+        Returns ``z_lp`` [B, N, M, P], the head's ``geo`` (envelopes on [B, N, M], 0 on padding, and
+        the surface vectors) and ``reach`` [B, 1, N, M], the log of the outermost envelope: an additive
+        attention mask that is 0 inside, tapers with the envelope, and is -inf out of reach.
+        """
+        cfg, x_p, keep = self.cfg, batch["poc_pos"], batch["poc_mask"][:, None, :].float()
+        rel = x_t[:, :, None] - x_p[:, None]  # [B, N, M, 3], from the pocket atom to the ligand atom
+        d = rel.norm(dim=-1)
+        f_short = envelope(d, cfg.lp_short_flat, cfg.lp_short_cutoff) * keep
+        r_vdw = self.vdw[batch["lig_feat"][..., 0]][:, :, None] + self.vdw[batch["poc_feat"][..., 0]][:, None, :]
+        # > 0 when the ligand atom is on the open side of the pocket atom, < 0 when it is in the protein.
+        facing = torch.einsum("bnmc,bmsc->bnms", rel / d.clamp(min=1e-6)[..., None], batch["poc_surface"].float())
+        z = self.short_dist(torch.cat([self.short_rbf(d), self.vdw_rbf(d / r_vdw), facing], dim=-1))
+        z_lp = f_short.unsqueeze(-1).to(z.dtype) * z
+        geo = {"f_short": f_short, "f_long": None, "surface": batch["poc_surface"]}
+        outer = f_short
+        if cfg.lp_geometry == "short+long":
+            f_long = envelope(d, cfg.lp_long_flat, cfg.lp_long_cutoff) * keep
+            z = self.long_dist(self.long_rbf(d))
+            z_lp = z_lp + f_long.unsqueeze(-1).to(z.dtype) * z
+            geo["f_long"] = outer = f_long
+        reach = torch.where(outer > 0, outer.clamp(min=1e-30).log(), torch.full_like(outer, float("-inf")))
+        return z_lp, geo, reach[:, None]
+
     def displacement(
         self, batch: dict, x_t: torch.Tensor, t: torch.Tensor, h_p: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -351,10 +521,22 @@ class PocketDiT(nn.Module):
 
         z_ll = self.ll_dist(self.ll_rbf(torch.cdist(x_t, x_t)))
         z_ll = z_ll + self.bond_embed(batch["lig_bond"]) + self.spd_embed(batch["lig_spd"])
-        z_lp = self.lp_dist(self.lp_rbf(torch.cdist(x_t, x_p)))
+        if self.cfg.lp_geometry == "legacy":
+            z_lp = self.lp_dist(self.lp_rbf(torch.cdist(x_t, x_p)))
+            geo, reach, ctx = None, None, h_p
+        else:
+            z_lp, geo, reach = self.lp_pair_features(batch, x_t)
+            ctx = torch.cat([h_p, self.null_token.to(h_p.dtype).expand(h_p.shape[0], 1, -1)], dim=1)
+        if self.cfg.pair_film:
+            # The same distance means something else at every t (in x_t a true 3-4 Å contact reads as
+            # 8.6 Å at t = 0 and 3.8 Å at t = 0.9), so let t rescale what the pair features say.
+            gain, shift = self.film_ll(c)[:, None, None].chunk(2, dim=-1)
+            z_ll = z_ll * (1 + gain) + shift
+            gain, shift = self.film_lp(c)[:, None, None].chunk(2, dim=-1)
+            z_lp = z_lp * (1 + gain) + shift
 
         lig_pad, poc_pad = ~lig_mask[:, None, None, :], ~poc_mask[:, None, None, :]
         for blk in self.blocks:
-            h = blk(h, c, h_p, z_ll, z_lp, lig_pad, poc_pad)
+            h = blk(h, c, ctx, z_ll, z_lp, lig_pad, poc_pad, reach)
 
-        return self.head(h, c, h_p, z_ll, z_lp, x_t, x_p, lig_mask, poc_mask)
+        return self.head(h, c, h_p, z_ll, z_lp, x_t, x_p, lig_mask, poc_mask, geo)

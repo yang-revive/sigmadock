@@ -391,6 +391,21 @@ def test_fragment_loss_and_backward(batch, rot_loss) -> None:
     assert set(metrics) == {"loss", "trans_mse", "rot_loss", "coord_mse", "dist_mse", "centroid_err"}
 
 
+def test_the_coordinate_term_adds_exactly_its_weight_times_the_logged_msd(batch) -> None:
+    """``coord_loss_weight`` adds w * coord_mse to the fragment loss, and 0 leaves the loss unchanged."""
+    model = PocketDiT(tiny_config())
+    torch.manual_seed(0)
+    _, base = flow_matching_loss(model, batch, FlowConfig(fragments=True, dist_loss_t_min=1.0))
+    torch.manual_seed(0)
+    loss, with_coord = flow_matching_loss(
+        model, batch, FlowConfig(fragments=True, dist_loss_t_min=1.0, coord_loss_weight=2.0)
+    )
+    assert with_coord["coord_mse"] > 0
+    assert with_coord["loss"] == pytest.approx(base["loss"] + 2.0 * base["coord_mse"], rel=1e-5)
+    loss.backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+
 def test_overfit_single_complex_in_fragment_mode() -> None:
     """A tiny model must learn to dock one complex from noise, now as rigid fragments."""
     if not DUMMY.exists():

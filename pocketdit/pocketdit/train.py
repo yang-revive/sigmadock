@@ -168,6 +168,10 @@ def main(argv: list[str] | None = None) -> None:
     cfg = parse_config(argv)
     if cfg.flow.rot_loss not in ("chordal", "geodesic"):
         raise ValueError(f"--flow.rot_loss must be chordal or geodesic, got {cfg.flow.rot_loss!r}")
+    if cfg.flow.prior not in ("atoms", "conformer"):
+        raise ValueError(f"--flow.prior must be atoms or conformer, got {cfg.flow.prior!r}")
+    if cfg.flow.prior == "conformer" and cfg.flow.fragments:
+        raise ValueError("--flow.prior conformer is the all-atom prior; fragment mode has its own (per-fragment) prior")
     torch.manual_seed(cfg.seed)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if cfg.device == "auto" else cfg.device)
     out_dir = Path(cfg.out_dir)
@@ -175,13 +179,16 @@ def main(argv: list[str] | None = None) -> None:
     (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
 
     loader_kw = {"collate_fn": collate, "num_workers": cfg.num_workers, "persistent_workers": cfg.num_workers > 0}
-    train_ds = ComplexDataset(cfg.train_dir, cfg.crop, train=True, fragments=cfg.flow.fragments)
+    needs_template = cfg.flow.prior == "conformer"
+    train_ds = ComplexDataset(cfg.train_dir, cfg.crop, train=True, fragments=cfg.flow.fragments, template=needs_template)
     batch_size = min(cfg.batch_size, len(train_ds))
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=True, **loader_kw)
     val_loader = None
     if cfg.val_dir:
         # train=False: the deterministic shell, so validation numbers are comparable across steps.
-        val_ds = ComplexDataset(cfg.val_dir, cfg.crop, train=False, fragments=cfg.flow.fragments)
+        val_ds = ComplexDataset(
+            cfg.val_dir, cfg.crop, train=False, fragments=cfg.flow.fragments, template=needs_template
+        )
         val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, **loader_kw)
 
     model = PocketDiT(cfg.model).to(device)

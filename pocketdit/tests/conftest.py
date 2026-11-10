@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from pocketdit.chem import featurize_complex, load_ligand
-from pocketdit.data import PocketCrop, crop_pocket
+from pocketdit.data import TEMPLATE_KEY, PocketCrop, crop_pocket, ligand_template
 from pocketdit.model import ModelConfig, PocketDiT
 
 DUMMY = Path(__file__).resolve().parents[2] / "notebooks" / "dummy_data"
@@ -16,6 +16,7 @@ def load_item(name: str, pocket_cutoff: float = 15.0, crop: PocketCrop | None = 
     mol = load_ligand(next(folder.glob("*_ligand.sdf")))
     item = featurize_complex(next(folder.glob("*_protein.pdb")), mol, mol.GetConformer().GetPositions(), pocket_cutoff)
     item["name"] = name
+    item[TEMPLATE_KEY] = ligand_template(mol)  # what preprocessing stores by default
     return crop_pocket(item, crop or PocketCrop(), train=train)
 
 

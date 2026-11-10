@@ -79,8 +79,20 @@ def fragment_template(mol: Chem.Mol, ligand: Path, template: str) -> np.ndarray:
     return load_template(mol, found[0])
 
 
-def _process(job: tuple[Row, Path, float, float, int, bool, str]) -> str | None:
-    (protein, ligand, ref), out_dir, cutoff, com_cutoff, max_atoms, fragments, template = job
+def ligand_template(mol: Chem.Mol) -> torch.Tensor:
+    """A fresh ETKDG conformer of the ligand, centred on its centroid: [N, 3] float32.
+
+    What the conformer prior (``FlowConfig.prior == "conformer"``) starts from. Deliberately not the
+    crystal pose: that would hand the model the bound conformation, which inference never has.
+    """
+    pos = embed_template(mol)
+    if pos.shape != (mol.GetNumAtoms(), 3):
+        raise ValueError(f"template has {len(pos)} atoms, ligand {mol.GetNumAtoms()}")
+    return torch.from_numpy((pos - pos.mean(0)).astype(np.float32))
+
+
+def _process(job: tuple[Row, Path, float, float, int, bool, str, bool]) -> str | None:
+    (protein, ligand, ref), out_dir, cutoff, com_cutoff, max_atoms, fragments, template, lig_template = job
     name = complex_name((protein, ligand, ref))
     try:
         mol = load_ligand(ligand)
@@ -88,6 +100,8 @@ def _process(job: tuple[Row, Path, float, float, int, bool, str]) -> str | None:
             raise ValueError(f"{mol.GetNumAtoms()} heavy atoms > {max_atoms}")
         ref_pos = load_ligand(ref).GetConformer().GetPositions() if ref else mol.GetConformer().GetPositions()
         item = featurize_complex(protein, mol, ref_pos, pocket_cutoff=cutoff, com_cutoff=com_cutoff)
+        if lig_template:
+            item[TEMPLATE_KEY] = ligand_template(mol)
         if fragments:
             # Filed as a failure rather than cached: a pose that cannot be trained on (see rigid).
             # Checked before the ETKDG embedding, which is the slow part on exactly these ligands.
@@ -112,10 +126,11 @@ def preprocess(
     workers: int,
     fragments: bool = False,
     template: str = "etkdg",
+    lig_template: bool = True,
 ) -> None:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    jobs = [(row, out_dir, pocket_cutoff, com_cutoff, max_atoms, fragments, template) for row in rows]
+    jobs = [(row, out_dir, pocket_cutoff, com_cutoff, max_atoms, fragments, template, lig_template) for row in rows]
     if workers > 1:
         with Pool(workers) as pool:
             errors = [e for e in pool.imap_unordered(_process, jobs, chunksize=8) if e]
@@ -220,6 +235,31 @@ class PocketCrop:
 DROPPED_BY_CROP = ("poc_res_id", "poc_res_dmin", "ref_pos", "ref_radius", "poc_cache_cutoff")
 FRAGMENT_KEYS = ("frag_idx", "frag_local", "frag_free", "frag_axis")  # what the model needs to place fragments
 FRAGMENT_TARGET_KEYS = ("frag_trans", "frag_rot", "frag_rot_mask", "frag_pairing")  # and to train on them
+TEMPLATE_KEY = "lig_template"  # ETKDG conformer the conformer prior starts from (data.ligand_template)
+SURFACE_SCALES = (6.0, 10.0)  # Å, neighbourhood radii of the two surface vectors (see surface_vectors)
+
+
+def surface_vectors(pos: torch.Tensor, shell: torch.Tensor, scales: tuple[float, ...] = SURFACE_SCALES) -> torch.Tensor:
+    """Which way is open space, seen from each pocket atom: [M, len(scales), 3].
+
+    Minus the weighted mean of the unit vectors from the atom to its protein neighbours within each
+    radius, weights ``0.5 (1 + cos(pi d / R))`` so closer neighbours count more and the edge is
+    smooth. The vector points from the protein mass towards the cavity or the solvent; its length is
+    how one-sided the neighbourhood is -- near 0 deep in the protein, towards 1 on an exposed tip.
+    Equivariant: it turns with the complex, and so does anything the model builds from it.
+
+    ``shell`` must be the whole cached shell rather than the cropped pocket. The crop's outer atoms
+    have their far side cut away, and their vectors would point out of the pocket -- into protein
+    that simply is not in the crop.
+    """
+    rel = shell[None] - pos[:, None]  # [M, S, 3]
+    d = rel.norm(dim=-1)
+    unit = rel / d.clamp(min=1e-6)[..., None]
+    out = []
+    for radius in scales:
+        w = torch.where((d > 1e-3) & (d < radius), 0.5 * (1 + torch.cos(math.pi * d / radius)), torch.zeros_like(d))
+        out.append(-(w[..., None] * unit).sum(1) / w.sum(1, keepdim=True).clamp(min=1e-6))
+    return torch.stack(out, 1)
 
 
 def _residue_distance(poc_pos: torch.Tensor, ref: torch.Tensor, res_id: torch.Tensor, n_res: int) -> torch.Tensor:
@@ -314,6 +354,7 @@ def crop_pocket(item: dict, crop: PocketCrop, train: bool = False) -> dict:
     atoms = torch.isin(res_id, take)
     out = {k: v for k, v in item.items() if k not in DROPPED_BY_CROP}
     out["poc_feat"], out["poc_pos"] = item["poc_feat"][atoms], item["poc_pos"][atoms]
+    out["poc_surface"] = surface_vectors(out["poc_pos"].float(), item["poc_pos"].float())  # from the whole shell
     return out
 
 
@@ -324,7 +365,12 @@ class ComplexDataset(Dataset):
     """Cached complexes, with the pocket narrowed to ``crop`` as each one is loaded."""
 
     def __init__(
-        self, cache_dir: str | Path, crop: PocketCrop | None = None, train: bool = False, fragments: bool = False
+        self,
+        cache_dir: str | Path,
+        crop: PocketCrop | None = None,
+        train: bool = False,
+        fragments: bool = False,
+        template: bool = False,
     ) -> None:
         self.files = sorted(Path(cache_dir).glob("*.pt"))
         if not self.files:
@@ -332,6 +378,11 @@ class ComplexDataset(Dataset):
         self.crop = crop or PocketCrop()
         self.train = train
         first = torch.load(self.files[0], weights_only=True)
+        if template and TEMPLATE_KEY not in first:
+            raise ValueError(
+                f"{cache_dir} has no ligand templates (missing {TEMPLATE_KEY}); re-run pocketdit.data "
+                f"(without --no_lig_template) to train with --flow.prior conformer"
+            )
         if fragments:
             missing = [k for k in FRAGMENT_KEYS + FRAGMENT_TARGET_KEYS if k not in first]
             if missing:
@@ -383,6 +434,14 @@ def collate(items: list[dict]) -> dict:
         out["poc_feat"][b, :m] = it["poc_feat"]
         out["poc_pos"][b, :m] = it["poc_pos"]
         out["poc_mask"][b, :m] = True
+    if all("poc_surface" in it for it in items):
+        out["poc_surface"] = torch.zeros(B, M, *items[0]["poc_surface"].shape[1:])
+        for b, it in enumerate(items):
+            out["poc_surface"][b, : len(it["poc_pos"])] = it["poc_surface"]
+    if all(TEMPLATE_KEY in it for it in items):
+        out[TEMPLATE_KEY] = torch.zeros(B, N, 3)
+        for b, it in enumerate(items):
+            out[TEMPLATE_KEY][b, : len(it["lig_pos"])] = it[TEMPLATE_KEY]
     if all("frag_idx" in it for it in items):
         out.update(_collate_fragments(items, N))
     return out
@@ -460,6 +519,12 @@ def main(argv: list[str] | None = None) -> None:
         help='with --fragments, the fixed internal geometry: "etkdg" (a fresh conformer), "crystal" '
         '(the true pose), or a glob next to each ligand such as "*_ligand_start_conf.sdf"',
     )
+    p.add_argument(
+        "--no_lig_template",
+        action="store_true",
+        help="skip the ETKDG conformer stored for --flow.prior conformer (a ligand ETKDG cannot embed is "
+        "otherwise listed as a failure)",
+    )
     p.add_argument("--workers", type=int, default=8)
     args = p.parse_args(argv)
     if args.root:
@@ -467,7 +532,15 @@ def main(argv: list[str] | None = None) -> None:
     else:
         rows = index_from_csv(args.csv)
     preprocess(
-        rows, args.out, args.pocket_cutoff, args.com_cutoff, args.max_atoms, args.workers, args.fragments, args.template
+        rows,
+        args.out,
+        args.pocket_cutoff,
+        args.com_cutoff,
+        args.max_atoms,
+        args.workers,
+        args.fragments,
+        args.template,
+        lig_template=not args.no_lig_template,
     )
 
 
